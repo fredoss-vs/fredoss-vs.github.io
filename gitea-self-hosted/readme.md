@@ -42,22 +42,22 @@ Gitea, PostgreSQL, Traefik et Gitea Actions dans une seule stack Docker Compose,
 # 1. Récupérer la stack
 git clone <url-de-ce-depot> gitea && cd gitea
 
-# 2. Renseigner les secrets
+# 2. Renseigner les variables (mots de passe, domaine)
 cp .env.example .env
 vi .env
 
-# 3. Générer la configuration du runner (AVANT le premier démarrage)
-docker run --rm --entrypoint gitea-runner docker.io/gitea/runner:6.0.1 \
-  config generate > runner/config.yaml
-
-# 4. Démarrer
-./deploy.bash
+# 3. Démarrer
+./deploy.sh            # ou ./deploy.sh --pull pour télécharger les images d'abord
 ```
+
+`deploy.sh` vérifie `.env`, génère les secrets Gitea, crée le réseau `proxy` et `runner/config.yaml` s'ils manquent, puis démarre les services dans l'ordre en attendant que chacun soit sain. Au premier démarrage, PostgreSQL crée automatiquement la base et l'utilisateur Gitea.
 
 Ouvrez ensuite `https://<IP_SERVEUR>/gitea/`, créez le compte administrateur, puis appliquez la section [Limiter l'accès](#limiter-laccès).
 
+**Activer le runner** : adaptez les labels dans `runner/config.yaml` ([Gitea Actions](#-gitea-actions)), générez un jeton, placez-le dans `RUNNER_REGISTRATION_TOKEN`, puis relancez `./deploy.sh`.
+
 > [!IMPORTANT]
-> Si `runner/config.yaml` n'existe pas au premier `docker compose up`, Docker crée un **dossier** à sa place et le runner ne démarre jamais. Voir [Dépannage](#-dépannage).
+> Ne lancez pas `docker compose up` avant `./deploy.sh` : si `runner/config.yaml` n'existe pas, Docker crée un **dossier** à sa place et le runner ne démarre jamais. Voir [Dépannage](#-dépannage).
 
 ---
 
@@ -102,10 +102,11 @@ flowchart LR
 .
 ├── compose.yml
 ├── .env.example            # modèle des variables (copier en .env)
-├── deploy.bash             # premier déploiement ordonné
+├── deploy.sh               # déploiement ordonné et idempotent
 ├── import-github-repos.sh  # import en masse de dépôts GitHub
 ├── github-repos.txt        # liste des dépôts à importer
-├── postgres/init/          # scripts SQL exécutés à la création de la base
+├── postgres/init/
+│   └── 01-gitea.sh         # crée l'utilisateur et la base Gitea (1er démarrage)
 ├── runner/config.yaml      # configuration du runner (labels, cache…)
 └── gitea/                  # monté sur /data dans le conteneur
     ├── git/repositories/   # dépôts (bare)
@@ -130,20 +131,16 @@ flowchart LR
 | `GITEA_DB_PASSWORD` | Mot de passe de cet utilisateur |
 | `GITEA_DOMAIN` | Nom d'hôte ou IP du serveur |
 | `GITEA_SSH_PORT` | Port SSH publié sur l'hôte (ex. `2222`) |
-| `GITEA_SECRET_KEY` | Généré par `deploy.bash` s'il vaut `replace_with_generated_secret` |
-| `GITEA_INTERNAL_TOKEN` | Généré par `deploy.bash` s'il vaut `replace_with_generated_token` |
+| `GITEA_SECRET_KEY` | Généré par `deploy.sh` s'il vaut `replace_with_generated_secret` |
+| `GITEA_INTERNAL_TOKEN` | Généré par `deploy.sh` s'il vaut `replace_with_generated_token` |
 | `RUNNER_REGISTRATION_TOKEN` | Jeton d'enregistrement du runner — voir [Gitea Actions](#-gitea-actions) |
 
 ### Création de la base
 
-`postgres/init/` est vide par défaut : créez l'utilisateur et la base au premier démarrage de PostgreSQL, ou placez l'équivalent dans un script `.sql` de ce dossier.
+Le script `postgres/init/01-gitea.sh` crée l'utilisateur `GITEA_DB_USER` et la base `GITEA_DB_NAME` (UTF-8, propriété de cet utilisateur) à partir des valeurs de `.env`.
 
-```bash
-docker compose up -d postgres
-docker exec -it prod_gitea_postgres psql -U postgres \
-  -c "CREATE USER gitea WITH PASSWORD '<GITEA_DB_PASSWORD>';" \
-  -c "CREATE DATABASE gitea OWNER gitea;"
-```
+> [!NOTE]
+> L'image PostgreSQL n'exécute ce script **qu'une seule fois**, à l'initialisation d'un volume de données vide. Modifier `.env` ensuite ne change ni l'utilisateur ni le mot de passe existants.
 
 ### `app.ini`
 

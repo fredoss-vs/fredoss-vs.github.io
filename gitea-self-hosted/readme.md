@@ -1,93 +1,171 @@
-# Self-Host (Docker) Gitea sur un Raspberry Pi 4 4GB
+<div align="center">
 
-## Installation rapide de Docker (Ubuntu)
+<img src="https://raw.githubusercontent.com/go-gitea/gitea/main/assets/logo.svg" alt="Logo Gitea" width="110">
+
+# Gitea sur Raspberry Pi
+
+**Une forge Git auto-hébergée, légère et prête pour la production.**
+
+Gitea, PostgreSQL, Traefik et Gitea Actions dans une seule stack Docker Compose, avec sauvegardes automatiques, healthchecks et une procédure de mise à jour éprouvée.
+
+![Gitea](https://img.shields.io/badge/Gitea-28.4.0-609926?logo=gitea&logoColor=white)
+![Gitea Runner](https://img.shields.io/badge/Gitea%20Runner-6.0.1-609926?logo=gitea&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Docker Compose](https://img.shields.io/badge/Docker%20Compose-v2-2496ED?logo=docker&logoColor=white)
+![Traefik](https://img.shields.io/badge/Traefik-reverse%20proxy-24A1C1?logo=traefikproxy&logoColor=white)
+![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-arm64-A22846?logo=raspberrypi&logoColor=white)
+
+[Démarrage rapide](#-démarrage-rapide) · [Architecture](#-architecture) · [Configuration](#-configuration) · [Gitea Actions](#-gitea-actions) · [Sauvegarde](#-sauvegarde--restauration) · [Mise à jour](#-mise-à-jour) · [Dépannage](#-dépannage) · [Sécurité](#-sécurité)
+
+</div>
+
+---
+
+## ✨ Fonctionnalités
+
+- **Gitea + PostgreSQL 16** — base de données robuste plutôt que SQLite
+- **Publication sous un sous-chemin** (`https://<hôte>/gitea/`) derrière Traefik, TLS géré par le proxy
+- **Gitea Actions** — runner intégré, jobs exécutés dans des conteneurs Docker arm64
+- **Sauvegarde automatique** de la base chaque jour, avec rotation (7 jours, 4 semaines, 3 mois)
+- **Réseau base de données isolé** (`internal: true`) — PostgreSQL n'a aucun accès sortant
+- **Healthchecks** sur chaque service et limites CPU / mémoire adaptées à un Raspberry Pi
+- **Instance privée par défaut** — inscriptions fermées, connexion obligatoire
+
+---
+
+## 🚀 Démarrage rapide
+
+> [!NOTE]
+> Prérequis : Docker Engine et Docker Compose v2, un Traefik déjà en place sur le réseau Docker externe `proxy`, avec un point d'entrée `websecure`.
+
 ```bash
-# Installer Docker Engine + Compose v2
-curl -fsSL https://get.docker.com | sudo sh
+# 1. Récupérer la stack
+git clone <url-de-ce-depot> gitea && cd gitea
 
-# Ajouter l'utilisateur au groupe docker (éviter sudo)
-sudo usermod -aG docker $USER
-newgrp docker
+# 2. Renseigner les secrets
+cp .env.example .env
+vi .env
 
-# Vérifier l'installation
-docker run hello-world
+# 3. Générer la configuration du runner (AVANT le premier démarrage)
+docker run --rm --entrypoint gitea-runner docker.io/gitea/runner:6.0.1 \
+  config generate > runner/config.yaml
 
-# Vérifier Docker Compose v2
-docker compose version
+# 4. Démarrer
+./deploy.bash
 ```
 
-## Installation Gitea 
-```bash
-cd /home/pi/gitea && vi docker-compose.yml
-```
-```yml
-# docker-compose.yml — Gitea optimisé Raspberry Pi
-# Compose v2.xx
-# Ce docker compose est optimisé pour un usage SQLite  -> configuration dans app.ini de la .db
+Ouvrez ensuite `https://<IP_SERVEUR>/gitea/`, créez le compte administrateur, puis appliquez la section [Limiter l'accès](#limiter-laccès).
 
-networks:
-  gitea:
-    external: false
+> [!IMPORTANT]
+> Si `runner/config.yaml` n'existe pas au premier `docker compose up`, Docker crée un **dossier** à sa place et le runner ne démarre jamais. Voir [Dépannage](#-dépannage).
 
-services:
-  server:
-    image: gitea/gitea:latest
-    container_name: gitea
-    restart: always
-    networks:
-      - gitea
-    environment:
-      - USER_UID=1000
-      - USER_GID=1000
-    volumes:
-       #  répertoire de données Gitea (config, BDD, repos, logs...)
-      - ./gitea:/data
-       # uniquement le sous-dossier repositories / utile en cas de crash, car dépôt intact et indépendant → repos récupérables
-      - /home/pi/gitea/git/repositories:/data/git/repositories
-      - /etc/timezone:/etc/timezone:ro
-      - /etc/localtime:/etc/localtime:ro
-    ports:
-      - "3000:3000"
-      - "2222:22"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/"]
-      interval: 60s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-    deploy:
-      resources:         # Exemple avec RPI 4 avec 4GB Ram
-        limits:
-          memory: 1G      # confortable, laisse 3G pour l'OS et les autres services
-          cpus: "2.0"     # RPi 4 = 4 cœurs, 2 alloués est raisonnable
+---
+
+## 🧭 Architecture
+
+```mermaid
+flowchart LR
+    client["Navigateur / client Git"]
+    traefik["Traefik<br/>TLS + strip /gitea"]
+    gitea["Gitea<br/>:3000 / :22"]
+    pg[("PostgreSQL 16")]
+    backup["pgbackup<br/>dump quotidien"]
+    runner["Gitea Runner"]
+    jobs[["Conteneurs de jobs"]]
+
+    client -- "HTTPS /gitea" --> traefik
+    client -- "SSH :2222" --> gitea
+    traefik -- "HTTP" --> gitea
+    gitea --> pg
+    backup --> pg
+    runner -- "récupère les jobs" --> gitea
+    runner -- "docker.sock" --> jobs
 ```
 
+| Service | Conteneur | Image | Rôle |
+|---|---|---|---|
+| `postgres` | `prod_gitea_postgres` | `postgres:16-alpine` | Base de données |
+| `gitea` | `prod_gitea` | `docker.gitea.com/gitea:28.4.0` | Forge Git (web + SSH) |
+| `runner` | `prod_gitea_runner` | `docker.io/gitea/runner:6.0.1` | Exécution des workflows Gitea Actions |
+| `pgbackup` | `prod_gitea_pgbackup` | `prodrigestivill/postgres-backup-local:16-alpine` | Dump PostgreSQL planifié |
 
-## Limiter l'accès à Gitea 
+| Réseau | Type | Membres |
+|---|---|---|
+| `proxy` | externe | Traefik, `gitea` |
+| `gitea_app` | bridge | `gitea`, `runner`, `postgres` |
+| `gitea_db` | **internal** | `gitea`, `postgres`, `pgbackup` |
 
-**A faire une fois le compte Admin créé !**
-```bash
-docker exec -it gitea vi /data/gitea/conf/app.ini
+<details>
+<summary><b>Arborescence du projet</b></summary>
+
+```text
+.
+├── compose.yml
+├── .env.example            # modèle des variables (copier en .env)
+├── deploy.bash             # premier déploiement ordonné
+├── import-github-repos.sh  # import en masse de dépôts GitHub
+├── github-repos.txt        # liste des dépôts à importer
+├── postgres/init/          # scripts SQL exécutés à la création de la base
+├── runner/config.yaml      # configuration du runner (labels, cache…)
+└── gitea/                  # monté sur /data dans le conteneur
+    ├── git/repositories/   # dépôts (bare)
+    ├── git/lfs/            # objets LFS
+    ├── gitea/conf/app.ini  # configuration Gitea
+    └── gitea/indexers/     # index de recherche (reconstructibles)
 ```
+
+</details>
+
+---
+
+## ⚙️ Configuration
+
+### Variables d'environnement (`.env`)
+
+| Variable | Description |
+|---|---|
+| `POSTGRES_PASSWORD` | Mot de passe du super-utilisateur `postgres` |
+| `GITEA_DB_NAME` | Nom de la base Gitea (ex. `gitea`) |
+| `GITEA_DB_USER` | Utilisateur PostgreSQL de Gitea (ex. `gitea`) |
+| `GITEA_DB_PASSWORD` | Mot de passe de cet utilisateur |
+| `GITEA_DOMAIN` | Nom d'hôte ou IP du serveur |
+| `GITEA_SSH_PORT` | Port SSH publié sur l'hôte (ex. `2222`) |
+| `GITEA_SECRET_KEY` | Généré par `deploy.bash` s'il vaut `replace_with_generated_secret` |
+| `GITEA_INTERNAL_TOKEN` | Généré par `deploy.bash` s'il vaut `replace_with_generated_token` |
+| `RUNNER_REGISTRATION_TOKEN` | Jeton d'enregistrement du runner — voir [Gitea Actions](#-gitea-actions) |
+
+### Création de la base
+
+`postgres/init/` est vide par défaut : créez l'utilisateur et la base au premier démarrage de PostgreSQL, ou placez l'équivalent dans un script `.sql` de ce dossier.
+
 ```bash
-# Modifier ces valeur pour bloquer les enregistrements / seules les personnes déjà enregistrée peuvent accéder 
-[service]
-DISABLE_REGISTRATION = true
-REQUIRE_SIGNIN_VIEW = true
+docker compose up -d postgres
+docker exec -it prod_gitea_postgres psql -U postgres \
+  -c "CREATE USER gitea WITH PASSWORD '<GITEA_DB_PASSWORD>';" \
+  -c "CREATE DATABASE gitea OWNER gitea;"
+```
 
-[database] # a la place de PGSQL pour une usge single user ! sinon préféré PGSQL pour du multiuser et adapter le docker compose !
-DB_TYPE = sqlite3
-PATH    = /data/gitea/gitea.db
+### `app.ini`
 
-# Facultatif - désactiver openid car non utilisé pour le moment 
-[openid]
-ENABLE_OPENID_SIGNIN = false
-ENABLE_OPENID_SIGNUP = false
+Le fichier se trouve dans `gitea/gitea/conf/app.ini` (`/data/gitea/conf/app.ini` dans le conteneur). Les paramètres de base de données et les secrets sont injectés par les variables `GITEA__…` du `compose.yml`.
 
-[indexer]
-ISSUE_INDEXER_PATH = /data/gitea/indexers/issues.bleve
-REPO_INDEXER_ENABLED = true
-REPO_INDEXER_PATH = /data/gitea/indexers/repos.bleve
+```ini
+[server]
+DOMAIN               = <IP_SERVEUR>
+ROOT_URL             = https://<IP_SERVEUR>/gitea/
+PUBLIC_URL_DETECTION = legacy
+PROTOCOL             = http
+HTTP_PORT            = 3000
+SSH_DOMAIN           = <IP_SERVEUR>
+SSH_PORT             = 2222
+START_SSH_SERVER     = false
+LFS_START_SERVER     = true
+OFFLINE_MODE         = true
+
+[security]
+INSTALL_LOCK                  = true
+REVERSE_PROXY_LIMIT           = 1
+REVERSE_PROXY_TRUSTED_PROXIES = *
 
 [git.timeout]
 DEFAULT = 3600
@@ -98,271 +176,266 @@ PULL    = 3600
 GC      = 3600
 ```
 
-##  Ajout topics/tags 
+> [!WARNING]
+> `PUBLIC_URL_DETECTION = legacy` est **indispensable** avec un sous-chemin. Depuis Gitea 1.26, la valeur par défaut est `auto`, ce qui peut produire des liens sans le préfixe `/gitea/`.
 
-- Il faut combiner les **Organizations** (comme classeurs) avec les **Tags** pour organiser efficacement un grand nombre de dépôts.
+### Limiter l'accès
 
-📷
-![Ajout topics/tags](add_topics.png)
+À appliquer **une fois le compte administrateur créé**, puis `docker compose restart gitea` :
 
-## Suppression par erreur `container-images-network`
-
-Si une suppression par erreur du container-images-network est faite et que le volume local est toujours présent `(/home/pi/gitea/git/repositories)`. Il faut réimporter après l'exécution du nouveau container manuellement les dépots via le  GUI :
-  - http://10.0.0.xxx:3000/user/settings/repos
-  - Il faut simplement aller sous **"Configuration"-  "dépots"  et "Adopter les fichiers"**
-
-
-## Backup dépôts GIT
-
-**Les dépôts GIT importés se trouvent à cet emplacement dans le container:** `/data/git/repositories/`
-```bash
-docker exec -u git gitea ls -la /data/git/repositories/
-```
-
-- Informations pour backup manuel
-```bash
-###################
-# SAUVEGARDES GITEA 
-###################
- 
-
-# ─────────────────────────────────────────────
-# 1) Sauvegarde des dépôts Gitea directement sur l'hôte (méthode recommandée)
-# ─────────────────────────────────────────────
-docker exec gitea tar -cz /data/git/repositories > /home/pi/gitea-repos.tar.gz
-# Vérifier que l'archive est bien créée et non vide
-ls -lh /home/pi/gitea-repos.tar.gz
-# Lister le contenu sans extraire
-tar -tzf /home/pi/gitea-repos.tar.gz | head -20
-
-# ─────────────────────────────────────────────
-# 2) Sauvegarde des dépôts Gitea via fichier créé dans le conteneur
-# ─────────────────────────────────────────────
-docker exec gitea tar -czvf /tmp/gitea-repos.tar.gz /data/git/repositories
-docker cp gitea:/tmp/gitea-repos.tar.gz /home/pi/
-
-
-# ─────────────────────────────────────────────
-# 3) Sauvegarde complète Gitea (dépôts + config + avatars + index + logs)
-# ─────────────────────────────────────────────
-docker exec gitea tar -czvf /tmp/gitea-full-backup.tar.gz /data
-docker cp gitea:/tmp/gitea-full-backup.tar.gz .
-
-
-# Contenu de l'archive complète :
-#   - dépôts : /data/git/repositories/
-#   - config : /data/gitea/conf/app.ini
-#   - avatars : /data/gitea/avatars/
-#   - attachments : /data/gitea/attachments/
-#   - indexers, sessions, logs, etc.
-
-
-###############
-#  RESTAURATION
-###############
-
-# ─────────────────────────────────────────────
-# Restauration des dépôts seuls
-# ─────────────────────────────────────────────
-tar -xzvf gitea-repos.tar.gz -C /srv/gitea/git/
-
-
-# ─────────────────────────────────────────────
-# Restauration complète Gitea
-# ─────────────────────────────────────────────
-tar -xzvf gitea-full-backup.tar.gz -C /srv/gitea/
-```
-
-- Backup avec Script 
-```bash
-cd /home/pi/backups/gitea && vi backup_gitea.bash
-```
-```bash
-#!/bin/bash
-
-BACKUP_DIR="/home/pi/backups/gitea"
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-GITEA_DATA="/home/pi/gitea"
-GITEA_REPOS="/home/pi/gitea/git/repositories"
-CONTAINER_NAME="gitea"
-
-mkdir -p "$BACKUP_DIR"
-
-echo "================================================"
-echo " 🔍 Test Backup Gitea — $TIMESTAMP"
-echo "================================================"
-
-# --- Tailles avant backup ---
-echo ""
-echo "📊 Tailles des sources :"
-sudo du -sh "$GITEA_DATA" --exclude="$GITEA_REPOS"
-sudo du -sh "$GITEA_REPOS"
-sudo find "$GITEA_DATA" -name "*.db" -ls
-
-# --- Arrêt conteneur ---
-docker stop "$CONTAINER_NAME" 2>/dev/null && echo "✅ Conteneur arrêté"
-
-# --- Backup données ---
-sudo tar -czf "$BACKUP_DIR/gitea-data_$TIMESTAMP.tar.gz" \
-    --exclude="$GITEA_DATA/git/repositories" \
-    "$GITEA_DATA" \
-    && echo "✅ gitea-data sauvegardé" \
-    || echo "❌ Échec gitea-data"
-
-# --- Backup repos ---
-sudo tar -czf "$BACKUP_DIR/gitea-repos_$TIMESTAMP.tar.gz" \
-    "$GITEA_REPOS" \
-    && echo "✅ gitea-repos sauvegardé" \
-    || echo "❌ Échec gitea-repos"
-
-# --- Redémarrage ---
-docker start "$CONTAINER_NAME" 2>/dev/null && echo "✅ Conteneur redémarré"
-
-# --- Résumé comparatif ---
-echo ""
-echo "📦 Résultat archives :"
-echo "---"
-ls -lh "$BACKUP_DIR"/*"$TIMESTAMP"*
-echo "---"
-echo "📁 Contenu gitea-data :"
-tar -tzf "$BACKUP_DIR/gitea-data_$TIMESTAMP.tar.gz" | grep "\.db\|\.ini\|\.pem"
-echo "---"
-du -sh "$BACKUP_DIR"
-```
-
-Exécution du script 
-```bash
-sudo bash backup_gitea.bash
-```
-
-
-## Restauration 
-```bash 
-# Remplace TIMESTAMP par la valeur réelle, ex : gitea-data_20260309_132717.tar.gz.
-sudo tar -xzf gitea-data_TIMESTAMP.tar.gz  -C /
-sudo tar -xzf gitea-repos_TIMESTAMP.tar.gz -C /
-```
-
-
-# Avec Certificat auto-signé (pour du local uniquement )
-
-## Gitea — Configuration SSL Auto-Signé (Natif)
-
-> **Contexte** : Gitea déployé via Docker sur réseau local, sans domaine public.  
-> **Objectif** : Chiffrement HTTPS avec certificat auto-signé généré nativement par Gitea.
-
----
-
-Prérequis
-
-- Container Gitea opérationnel (`docker ps | grep gitea`)
-- Accès SSH au serveur host
-- IP locale du serveur : `10.0.0.xxx` = **A adapter**
-
----
-
-## Étape 1 — Générer le certificat SSL
-```bash
-docker exec -u git gitea gitea cert \
-  --host 10.0.0.xxx \
-  --out /data/gitea/cert.pem \
-  --keyout /data/gitea/key.pem
-```
-
-> Génère un certificat auto-signé valide 1 an dans `/data/gitea/`.
-
----
-
-## Étape 2 — Modifier la **configuration app.ini**
-```bash
-docker exec -it gitea vi /data/gitea/conf/app.ini
-```
-
-Modifier ou ajouter la section `[server]` :
 ```ini
-[server]
-APP_DATA_PATH    = /data/gitea
-DOMAIN           = 10.0.0.xxx
-SSH_DOMAIN       = 10.0.0.xxx
-HTTP_PORT        = 3000
-ROOT_URL         = https://10.0.0.xxx:3000/
-DISABLE_SSH      = false
-SSH_PORT         = 22
-SSH_LISTEN_PORT  = 22
-LFS_START_SERVER = true
-LFS_JWT_SECRET   = <YOUR_LFS_JWT_SECRET>
-OFFLINE_MODE     = true
-PROTOCOL         = https
-CERT_FILE        = /data/gitea/cert.pem
-KEY_FILE         = /data/gitea/key.pem
+[service]
+DISABLE_REGISTRATION = true
+REQUIRE_SIGNIN_VIEW  = true
+
+[openid]
+ENABLE_OPENID_SIGNIN = false
+ENABLE_OPENID_SIGNUP = false
 ```
 
-## Étape 3 — Redémarrer le container
-```bash
-docker restart gitea
+> [!TIP]
+> Vérification : en navigation privée, `https://<IP_SERVEUR>/gitea/explore/repos` doit rediriger vers la page de connexion.
+
+### Traefik
+
+Gitea n'expose pas son port HTTP sur l'hôte : tout le trafic web passe par Traefik, qui retire le préfixe `/gitea` avant de transmettre la requête.
+
+```yaml
+labels:
+  - "traefik.enable=true"
+  - "traefik.docker.network=proxy"
+  - "traefik.http.routers.gitea.rule=PathPrefix(`/gitea`)"
+  - "traefik.http.routers.gitea.entrypoints=websecure"
+  - "traefik.http.routers.gitea.tls=true"
+  - "traefik.http.middlewares.gitea-stripprefix.stripprefix.prefixes=/gitea"
+  - "traefik.http.routers.gitea.middlewares=gitea-stripprefix"
+  - "traefik.http.services.gitea.loadbalancer.server.port=3000"
 ```
 
+Avec un certificat auto-signé, désactivez la vérification TLS **par dépôt** côté client (`git config http.sslVerify false`) ou utilisez SSH.
 
+### Healthcheck
 
-## Étape 4 — Vérifier le bon fonctionnement
-```bash
-curl -k https://10.0.0.xxx:3000/api/v1/version
-# Réponse attendue :
-{"version":"1.25.4"}
-```
-> Le flag `-k` désactive la vérification du certificat côté curl — comportement normal pour un certificat auto-signé.
-
-
-
-## Étape 5 — Configurer les postes clients Git
-
-Pour éviter les erreurs SSL lors des opérations `git push` / `git pull` :
-```bash
-# Option 1 — Par dépôt uniquement (recommandé)
-git config http.sslVerify false
-# Option 2 — Globalement sur le poste (moins recommandé)
-git config --global http.sslVerify false
+```yaml
+healthcheck:
+  test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/healthz || exit 1"]
 ```
 
-
-## Comportement navigateur
-
-Le navigateur affichera l'avertissement suivant :
-
-⚠️ Votre connexion n'est pas privée
-
-
-**Procédure pour accéder quand même :**
-
-1. Cliquer sur **Avancé**
-2. Cliquer sur **Continuer vers 10.0.0.xxx (non sécurisé)**
-
-> Le trafic est bien **chiffré** malgré l'avertissement. Celui-ci indique uniquement que le certificat n'est pas signé par une autorité de certification reconnue publiquement.
+L'endpoint `/api/healthz` vérifie aussi la connexion à la base. Évitez `wget --spider` sur `/` : la connexion est coupée avant la fin du rendu et Gitea journalise une erreur à chaque contrôle.
 
 ---
 
-## Renouvellement du certificat
+## 🤖 Gitea Actions
 
-Le certificat auto-signé expire après **1 an**. Pour le renouveler :
-```bash
-cd /home/pi/backups/gitea && vi renew_cert_gitea.sh
-```
-```bash
-# Régénérer le certificat
-docker exec -u root gitea openssl req -x509 -newkey rsa:4096 \
-  -keyout /data/gitea/key.pem \
-  -out /data/gitea/cert.pem \
-  -days 365 -nodes \
-  -subj "/CN=10.0.0.xxx"
+Le runner récupère les jobs auprès de Gitea et lance chacun d'eux dans un conteneur Docker, via le socket Docker de l'hôte.
 
-docker exec -u root gitea chown git:git /data/gitea/cert.pem /data/gitea/key.pem
-docker exec -u root gitea chmod 600 /data/gitea/key.pem
-docker restart gitea
+> [!NOTE]
+> Le projet `gitea/act_runner` a été renommé **`gitea/runner`** : image `docker.io/gitea/runner`, binaire `gitea-runner`, versions 6.x. Les versions 6.x exigent Gitea 1.26.2 ou plus récent.
+
+**1. Définir les labels dans `runner/config.yaml`**
+
+Quand `config.yaml` définit des labels, la variable `GITEA_RUNNER_LABELS` est ignorée : configurez-les ici.
+
+```yaml
+runner:
+  envs: {}
+  labels:
+    - "debian-trixie:docker://node:24-trixie"
+    - "ubuntu-latest:docker://node:24-trixie"
+
+container:
+  force_pull: false   # réutilise l'image locale au lieu de la retélécharger à chaque job
 ```
+
+| Partie | Rôle |
+|---|---|
+| `debian-trixie` / `ubuntu-latest` | Nom du label, à mettre dans `runs-on:` |
+| `docker://node:24-trixie` | Image du job — Node.js et Git requis par la plupart des actions |
+
+Le label `ubuntu-latest` permet aux workflows écrits pour GitHub de fonctionner sans modification.
+
+**2. Obtenir un jeton d'enregistrement**
+
+```bash
+docker exec -u git prod_gitea gitea actions generate-runner-token
+```
+
+Ou dans l'interface : **Administration du site → Actions → Runners → Créer un nouveau runner**. Placez le jeton dans `RUNNER_REGISTRATION_TOKEN` (`.env`).
+
+**3. Démarrer et vérifier**
+
+```bash
+docker compose up -d --force-recreate runner
+docker logs -f prod_gitea_runner
+# … Runner registered successfully.
+# … with labels: [debian-trixie ubuntu-latest], declare successfully
+```
+
+<details>
+<summary><b>Workflow de test</b></summary>
+
+`.gitea/workflows/test.yml` :
+
+```yaml
+name: test-runner
+on: [push]
+jobs:
+  test:
+    runs-on: debian-trixie
+    steps:
+      - run: |
+          cat /etc/os-release | head -2
+          uname -m
+```
+
+Après un push, le run doit apparaître en vert dans l'onglet **Actions** du dépôt.
+
+</details>
 
 ---
 
-## Références
+## 💾 Sauvegarde & restauration
 
-- [Gitea Documentation — HTTPS setup](https://docs.gitea.com/administration/https-setup)
-- [Gitea app.ini — Server configuration](https://docs.gitea.com/administration/config-cheat-sheet#server-server)
+### Sauvegarde automatique
+
+Le service `pgbackup` effectue un dump quotidien de la base dans le volume `gitea_postgres_backup`.
+
+```bash
+docker exec prod_gitea_pgbackup ls -lh /backups/last/ /backups/daily/
+```
+
+> [!WARNING]
+> Ce dump ne contient **que la base de données**. Les dépôts (`gitea/git/repositories`) doivent être sauvegardés séparément, idéalement sur un autre disque.
+
+### Sauvegarde manuelle complète
+
+```bash
+BK=~/backup-gitea-$(date +%Y%m%d) && mkdir -p "$BK"
+docker compose stop runner gitea
+
+# Base de données
+docker exec prod_gitea_postgres pg_dump -U postgres -Fc gitea > "$BK/gitea.dump"
+
+# Données — sans compression (les objets Git sont déjà compressés),
+# sans les index ni le cache d'archives (reconstruits automatiquement)
+sudo tar cf "$BK/gitea-data.tar" \
+  --exclude=./gitea/gitea/indexers \
+  --exclude=./gitea/gitea/repo-archive \
+  ./gitea
+
+cp compose.yml .env runner/config.yaml "$BK/"
+docker compose up -d gitea runner
+```
+
+<details>
+<summary><b>Restauration</b></summary>
+
+```bash
+docker compose stop runner gitea
+
+# Base (dump manuel au format -Fc)
+docker exec -i prod_gitea_postgres \
+  pg_restore -U postgres -d gitea --clean --if-exists < "$BK/gitea.dump"
+
+# Données
+sudo tar xf "$BK/gitea-data.tar" -C .
+
+docker compose up -d gitea runner
+```
+
+Depuis un dump `pgbackup` (SQL compressé) :
+
+```bash
+docker exec prod_gitea_pgbackup cat /backups/daily/<fichier>.sql.gz \
+  | gunzip | docker exec -i prod_gitea_postgres psql -U postgres -d gitea
+```
+
+</details>
+
+---
+
+## ⬆️ Mise à jour
+
+> [!CAUTION]
+> Gitea **ne permet pas de revenir à une version antérieure** une fois la base migrée. Faites toujours une sauvegarde complète avant de changer de version.
+
+| Étape | Action |
+|---|---|
+| 1 | Lire les sections **BREAKING** des [notes de version](https://github.com/go-gitea/gitea/releases) entre votre version et la version cible |
+| 2 | Faire une [sauvegarde manuelle complète](#sauvegarde-manuelle-complète) |
+| 3 | Pour un grand saut, passer par la **dernière version de chaque branche intermédiaire** |
+| 4 | Changer l'image, puis redémarrer |
+| 5 | Vérifier, puis mettre à jour le runner |
+
+```bash
+sed -i 's|docker.gitea.com/gitea:<ANCIENNE>|docker.gitea.com/gitea:<NOUVELLE>|' compose.yml
+docker compose pull gitea && docker compose up -d gitea
+docker logs -f prod_gitea   # migrations puis "Starting new Web server"
+```
+
+**Après chaque étape**, vérifiez :
+
+- [ ] `docker ps` affiche `prod_gitea` en `(healthy)`
+- [ ] `docker logs prod_gitea 2>&1 | grep -E "\[(W|E|F)\]"` ne montre rien de bloquant
+- [ ] L'interface s'affiche, avec la nouvelle version dans le pied de page
+- [ ] Les liens commencent bien par `https://<IP_SERVEUR>/gitea/`
+- [ ] Un clone SSH fonctionne
+- [ ] Un workflow Actions passe
+
+> [!NOTE]
+> Après une mise à jour majeure, Gitea peut reconstruire ses index de recherche (`Found older bleve index … rebuild`). La recherche de code reste incomplète tant que la reconstruction n'est pas terminée.
+
+---
+
+## 🩺 Dépannage
+
+| Symptôme | Cause | Solution |
+|---|---|---|
+| Runner : `read /config.yaml: is a directory` | Docker a créé un dossier à la place du fichier | Voir ci-dessous |
+| Runner : `runner registration token not found` | Jeton invalide ou réinitialisé | Générer un nouveau jeton, mettre à jour `.env`, `--force-recreate` |
+| Runner : `Labels from command will be ignored` | `config.yaml` définit déjà des labels | Modifier `runner.labels` dans `config.yaml` |
+| Runner : `fetching a task timed out after 5s` | Gitea lent à répondre (réindexation, charge) | Ignorer si ponctuel, sinon `fetch_timeout: 10s` |
+| Gitea : `Render failed … connection reset by peer` toutes les 15 s | Healthcheck `wget --spider` sur `/` | Utiliser `/api/healthz` |
+| Liens sans `/gitea/` | `PUBLIC_URL_DETECTION` à `auto` | `PUBLIC_URL_DETECTION = legacy` |
+| `Permission denied` avec `sudo cmd > fichier` | La redirection n'est pas exécutée en root | `cmd \| sudo tee fichier > /dev/null` |
+| Dépôts sur le disque mais absents de l'interface | Dépôts non adoptés | **Administration du site → Dépôts → Dépôts non adoptés** |
+
+<details>
+<summary><b>Réparer <code>runner/config.yaml</code> transformé en dossier</b></summary>
+
+```bash
+docker compose stop runner
+sudo rmdir runner/config.yaml
+docker run --rm --entrypoint gitea-runner docker.io/gitea/runner:6.0.1 \
+  config generate | sudo tee runner/config.yaml > /dev/null
+docker compose up -d --force-recreate runner
+```
+
+`--force-recreate` est nécessaire : l'ancien conteneur conserve un montage de type dossier.
+
+</details>
+
+---
+
+## 🔐 Sécurité
+
+- **Ne committez jamais** `.env`, `gitea/gitea/conf/app.ini` ni `gitea/gitea/jwt/` : ils contiennent `SECRET_KEY`, `INTERNAL_TOKEN`, `JWT_SECRET` et les mots de passe. Ils sont exclus par le `.gitignore`.
+- Les jetons du runner et les jetons d'accès personnels donnent accès à l'instance : ne les partagez pas.
+- `postgres` et `pgbackup` sont sur un réseau `internal` sans accès sortant.
+- Le `compose.yml` publie le port PostgreSQL sur l'hôte : retirez la section `ports` du service `postgres` si vous n'en avez pas besoin, ou limitez-le à votre réseau local avec un pare-feu.
+- Les limites `mem_limit` et `cpus` protègent l'hôte si un service s'emballe.
+
+---
+
+## 📚 Références
+
+- [Documentation Gitea](https://docs.gitea.com/)
+- [Configuration `app.ini` (cheat sheet)](https://docs.gitea.com/administration/config-cheat-sheet)
+- [Gitea derrière un reverse proxy](https://docs.gitea.com/administration/reverse-proxies)
+- [Gitea Actions](https://docs.gitea.com/usage/actions/overview)
+- [Notes de version de Gitea](https://github.com/go-gitea/gitea/releases) · [Notes de version de Gitea Runner](https://gitea.com/gitea/runner/releases)
+- [postgres-backup-local](https://github.com/prodrigestivill/docker-postgres-backup-local)
+
+<div align="center">
+<sub>Projet communautaire, non affilié à Gitea. Gitea est une marque de ses détenteurs respectifs.</sub>
+</div>
